@@ -452,10 +452,11 @@ fn direct_resume_safe_slash_commands_route_to_local_json_actions_831() {
         .expect("git init should launch");
 
     for (command, expected_kind, expected_status) in [
-        ("/version", "version", "ok"),
-        ("/sandbox", "sandbox", "warn"),
-        ("/diff", "diff", "ok"),
-        ("/status", "status", "ok"),
+        ("/version", "version", Some("ok")),
+        // Host-dependent: checked against the reported `active` flag below.
+        ("/sandbox", "sandbox", None),
+        ("/diff", "diff", Some("ok")),
+        ("/status", "status", Some("ok")),
     ] {
         let output = run_crudo(&root, &["--output-format", "json", command], &[]);
         assert!(
@@ -470,6 +471,11 @@ fn direct_resume_safe_slash_commands_route_to_local_json_actions_831() {
             .unwrap_or_else(|_| panic!("{command} must emit JSON (#831), got: {stdout:?}"));
 
         assert_eq!(parsed["kind"], expected_kind, "{command} kind: {parsed}");
+        let expected_status = expected_status.unwrap_or(if parsed["active"] == true {
+            "ok"
+        } else {
+            "warn"
+        });
         assert_eq!(
             parsed["status"], expected_status,
             "{command} status: {parsed}"

@@ -162,8 +162,8 @@ pub fn resolve_sandbox_status(config: &SandboxConfig, cwd: &Path) -> SandboxStat
 #[must_use]
 pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) -> SandboxStatus {
     let container = detect_container_environment();
-    let namespace_supported = cfg!(target_os = "linux") && unshare_user_namespace_works();
-    let network_supported = namespace_supported;
+    let namespace_supported = cfg!(target_os = "linux") && bwrap_namespaces_work();
+    let network_supported = namespace_supported && bwrap_network_namespace_works();
     let normalized_mounts = normalize_mounts(&request.allowed_mounts, cwd);
     let mounts_valid = request.filesystem_mode != FilesystemIsolationMode::AllowList
         || normalized_mounts.is_some();
@@ -177,12 +177,14 @@ pub fn resolve_sandbox_status_for_request(request: &SandboxRequest, cwd: &Path) 
     let mut fallback_reasons = Vec::new();
 
     if request.enabled && request.namespace_restrictions && !namespace_supported {
-        fallback_reasons
-            .push("namespace isolation unavailable (requires Linux with `unshare`)".to_string());
+        fallback_reasons.push(
+            "namespace isolation unavailable (requires Linux with a working `bwrap`)".to_string(),
+        );
     }
     if request.enabled && request.network_isolation && !network_supported {
-        fallback_reasons
-            .push("network isolation unavailable (requires Linux with `unshare`)".to_string());
+        fallback_reasons.push(
+            "network isolation unavailable (requires Linux with a working `bwrap`)".to_string(),
+        );
     }
     if request.enabled
         && request.filesystem_mode != FilesystemIsolationMode::Off
@@ -231,27 +233,50 @@ pub fn build_linux_sandbox_command(
     cwd: &Path,
     status: &SandboxStatus,
 ) -> Option<LinuxSandboxCommand> {
-    if !cfg!(target_os = "linux") || !status.enabled || !status.filesystem_active {
+    if !cfg!(target_os = "linux")
+        || !status.enabled
+        || !(status.filesystem_active || status.namespace_active || status.network_active)
+    {
         return None;
     }
 
-    let mut args = vec![
-        "--die-with-parent".to_string(),
-        "--new-session".to_string(),
-        "--unshare-user-try".to_string(),
-        "--unshare-pid".to_string(),
-        "--unshare-uts".to_string(),
-        "--unshare-ipc".to_string(),
-        "--proc".to_string(),
-        "/proc".to_string(),
-        "--dev".to_string(),
-        "/dev".to_string(),
-        "--tmpfs".to_string(),
-        "/tmp".to_string(),
-    ];
+    let mut args = vec!["--die-with-parent".to_string(), "--new-session".to_string()];
+    args.extend(BWRAP_NAMESPACE_FLAGS.iter().map(ToString::to_string));
     if status.network_active {
-        args.push("--unshare-net".to_string());
+        args.push(BWRAP_NETWORK_FLAG.to_string());
     }
+    let mut env = Vec::new();
+    if status.filesystem_active {
+        push_isolated_root(&mut args, cwd, status);
+        env.push(("HOME".to_string(), "/tmp/home".to_string()));
+        env.push(("TMPDIR".to_string(), "/tmp".to_string()));
+    } else {
+        // Filesystem isolation is off, but the requested namespaces must still
+        // apply: expose the host root instead of falling back to a host shell.
+        args.extend(["--dev-bind", "/", "/", "--proc", "/proc"].map(String::from));
+    }
+    args.extend([
+        "--chdir".into(),
+        cwd.display().to_string(),
+        "sh".into(),
+        "-lc".into(),
+        command.into(),
+    ]);
+    if let Ok(path) = env::var("PATH") {
+        env.push(("PATH".to_string(), path));
+    }
+
+    Some(LinuxSandboxCommand {
+        program: "bwrap".to_string(),
+        args,
+        env,
+    })
+}
+
+/// Append mounts for a root containing only the system runtime (read-only),
+/// the workspace, and any allow-listed directories.
+fn push_isolated_root(args: &mut Vec<String>, cwd: &Path, status: &SandboxStatus) {
+    args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(String::from));
     // These are the interpreter's immutable runtime dependencies. Everything
     // else is absent from the new root unless explicitly mounted below.
     for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64"] {
@@ -269,27 +294,6 @@ pub fn build_linux_sandbox_command(
             args.extend(["--ro-bind".into(), mount.clone(), mount.clone()]);
         }
     }
-    args.extend([
-        "--chdir".into(),
-        cwd.display().to_string(),
-        "sh".into(),
-        "-lc".into(),
-        command.into(),
-    ]);
-
-    let mut env = vec![
-        ("HOME".to_string(), "/tmp/home".to_string()),
-        ("TMPDIR".to_string(), "/tmp".to_string()),
-    ];
-    if let Ok(path) = env::var("PATH") {
-        env.push(("PATH".to_string(), path));
-    }
-
-    Some(LinuxSandboxCommand {
-        program: "bwrap".to_string(),
-        args,
-        env,
-    })
 }
 
 fn normalize_mounts(mounts: &[String], cwd: &Path) -> Option<Vec<String>> {
@@ -345,60 +349,28 @@ fn command_exists(command: &str) -> bool {
         .is_some_and(|paths| env::split_paths(&paths).any(|path| path.join(command).exists()))
 }
 
-/// Candidate `unshare` user-namespace mapping options, in preference order.
-///
-/// Most systems accept `--map-root-user` alone. Some hardened containers and
-/// seccomp profiles block unprivileged writes to `/proc/self/uid_map`; there,
-/// util-linux delegates to the setuid `newuidmap`/`newgidmap` helpers when
-/// `--map-auto` is also present.
-///
-/// That fallback therefore depends on the setuid helpers (the `uidmap`
-/// package on Debian/Ubuntu) and on the current user having a range in
-/// `/etc/subuid` and `/etc/subgid`. When either is missing, `--map-auto`
-/// fails and the startup probe rejects the candidate, keeping the plain form.
-///
-/// Each candidate is the **complete** static argument shape the launcher
-/// uses (see `build_linux_sandbox_command`): mapping flags followed by the
-/// namespace flags `--mount --ipc --pid --uts --fork`. The startup probe
-/// runs each candidate verbatim (plus a trivial program), so probe success
-/// implies launch success: on systems where the mapping works but the
-/// namespace flags are denied (e.g. AppArmor-restricted CI runners that
-/// block mount propagation in user namespaces), the probe fails and the
-/// sandbox stays disabled instead of activating a launcher that always
-/// errors.
-///
-/// `--net` is intentionally absent: it is appended only when network
-/// isolation is active (the non-default path), and probing with it would
-/// disable the sandbox on hosts that block network-namespace creation (e.g.
-/// Docker's default seccomp profile) even when network isolation is never
-/// requested.
-const UNSHARE_MAPPING_CANDIDATES: &[&[&str]] = &[
-    &[
-        "--user",
-        "--map-root-user",
-        "--mount",
-        "--ipc",
-        "--pid",
-        "--uts",
-        "--fork",
-    ],
-    &[
-        "--user",
-        "--map-root-user",
-        "--map-auto",
-        "--mount",
-        "--ipc",
-        "--pid",
-        "--uts",
-        "--fork",
-    ],
+/// Namespace flags shared by the launcher and the startup probe, so that probe
+/// success implies launch success. Probing another tool (e.g. `unshare`) is not
+/// equivalent: Ubuntu's `AppArmor` policy denies user namespaces per binary and
+/// ships an exemption for `bwrap` only.
+const BWRAP_NAMESPACE_FLAGS: &[&str] = &[
+    "--unshare-user-try",
+    "--unshare-pid",
+    "--unshare-uts",
+    "--unshare-ipc",
 ];
 
-/// Probe a candidate `unshare` mapping invocation with a trivial program.
-fn unshare_probe(args: &[&str]) -> bool {
-    std::process::Command::new("unshare")
-        .args(args)
-        .arg("true")
+/// Probed separately from [`BWRAP_NAMESPACE_FLAGS`]: some hosts block network
+/// namespaces, which must not disable the sandbox when network isolation was
+/// never requested.
+const BWRAP_NETWORK_FLAG: &str = "--unshare-net";
+
+/// Run a trivial program under `bwrap` with the launcher's namespace flags.
+fn bwrap_probe(extra_flags: &[&str]) -> bool {
+    std::process::Command::new("bwrap")
+        .args(BWRAP_NAMESPACE_FLAGS)
+        .args(extra_flags)
+        .args(["--ro-bind", "/", "/", "--proc", "/proc", "true"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -406,33 +378,19 @@ fn unshare_probe(args: &[&str]) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// The first mapping option set that works on this machine, if any.
-///
-/// Probes are cached for the process lifetime; a missing `unshare` binary or a
-/// kernel that refuses every mapping yields `None`.
-fn working_unshare_mapping() -> Option<&'static [&'static str]> {
-    use std::sync::OnceLock;
-    static MAPPING: OnceLock<Option<&'static [&'static str]>> = OnceLock::new();
-    *MAPPING.get_or_init(|| {
-        UNSHARE_MAPPING_CANDIDATES
-            .iter()
-            .copied()
-            .find(|args| unshare_probe(args))
-    })
-}
-
-/// Check whether `unshare --user` actually works on this system.
-/// On some CI environments (e.g. GitHub Actions), the binary exists but
-/// user namespaces are restricted, causing silent failures.
-fn unshare_user_namespace_works() -> bool {
+/// Whether `bwrap` can create the launcher's namespaces on this host. Cached
+/// for the process lifetime; a missing `bwrap` binary yields `false`.
+fn bwrap_namespaces_work() -> bool {
     use std::sync::OnceLock;
     static RESULT: OnceLock<bool> = OnceLock::new();
-    *RESULT.get_or_init(|| {
-        if !command_exists("unshare") {
-            return false;
-        }
-        working_unshare_mapping().is_some()
-    })
+    *RESULT.get_or_init(|| bwrap_probe(&[]))
+}
+
+/// Whether `bwrap` can additionally create a network namespace. Cached.
+fn bwrap_network_namespace_works() -> bool {
+    use std::sync::OnceLock;
+    static RESULT: OnceLock<bool> = OnceLock::new();
+    *RESULT.get_or_init(|| bwrap_probe(&[BWRAP_NETWORK_FLAG]))
 }
 
 #[cfg(test)]
@@ -492,72 +450,65 @@ mod tests {
         assert_eq!(request.allowed_mounts, vec!["tmp"]);
     }
 
-    #[test]
-    fn mapping_candidates_prefer_plain_root_mapping() {
-        assert!(!super::UNSHARE_MAPPING_CANDIDATES.is_empty());
-        for candidate in super::UNSHARE_MAPPING_CANDIDATES {
-            // Mapping flags.
-            assert!(candidate.contains(&"--user"));
-            assert!(candidate.contains(&"--map-root-user"));
-            // Namespace flags the real launcher appends — the probe must
-            // exercise the full invocation shape, not just mapping flags.
-            assert!(candidate.contains(&"--mount"));
-            assert!(candidate.contains(&"--ipc"));
-            assert!(candidate.contains(&"--pid"));
-            assert!(candidate.contains(&"--uts"));
-            assert!(candidate.contains(&"--fork"));
-        }
-        // The plain form must be tried first; `--map-auto` is only a fallback
-        // for kernels/containers that block unprivileged uid_map writes.
-        assert_eq!(
-            super::UNSHARE_MAPPING_CANDIDATES[0],
-            &[
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--ipc",
-                "--pid",
-                "--uts",
-                "--fork",
-            ]
-        );
-        // The second candidate inserts `--map-auto` in the position util-linux
-        // expects (after `--map-root-user`, before the namespace flags).
-        assert_eq!(
-            super::UNSHARE_MAPPING_CANDIDATES[1],
-            &[
-                "--user",
-                "--map-root-user",
-                "--map-auto",
-                "--mount",
-                "--ipc",
-                "--pid",
-                "--uts",
-                "--fork",
-            ]
-        );
+    fn status_for(
+        namespace: bool,
+        network: bool,
+        filesystem_mode: FilesystemIsolationMode,
+    ) -> super::SandboxStatus {
+        super::resolve_sandbox_status_for_request(
+            &SandboxConfig::default().resolve_request(
+                Some(true),
+                Some(namespace),
+                Some(network),
+                Some(filesystem_mode),
+                None,
+            ),
+            Path::new("/workspace"),
+        )
     }
 
     #[test]
     fn builds_linux_launcher_with_network_flag_when_requested() {
-        let config = SandboxConfig::default();
-        let status = super::resolve_sandbox_status_for_request(
-            &config.resolve_request(
-                Some(true),
-                Some(true),
-                Some(true),
-                Some(FilesystemIsolationMode::WorkspaceOnly),
-                None,
-            ),
-            Path::new("/workspace"),
-        );
+        let status = status_for(true, true, FilesystemIsolationMode::WorkspaceOnly);
 
         if let Some(launcher) =
             build_linux_sandbox_command("printf hi", Path::new("/workspace"), &status)
         {
-            assert_eq!(launcher.program, "unshare");
-            assert!(launcher.args.iter().any(|arg| arg == "--mount"));
-            assert!(launcher.args.iter().any(|arg| arg == "--net") == status.network_active);
+            assert_eq!(launcher.program, "bwrap");
+            for flag in super::BWRAP_NAMESPACE_FLAGS {
+                assert!(launcher.args.iter().any(|arg| arg == flag));
+            }
+            assert_eq!(
+                launcher
+                    .args
+                    .iter()
+                    .any(|arg| arg == super::BWRAP_NETWORK_FLAG),
+                status.network_active
+            );
         }
+    }
+
+    #[test]
+    fn filesystem_mode_off_still_launches_inside_requested_namespaces() {
+        let status = status_for(true, false, FilesystemIsolationMode::Off);
+        let launcher = build_linux_sandbox_command("true", Path::new("/workspace"), &status);
+
+        // Either the namespaces are enforced or execution is refused; the
+        // command must never be allowed to fall through to a host shell.
+        assert_eq!(launcher.is_some(), status.execution_allowed);
+        if let Some(launcher) = launcher {
+            assert_eq!(launcher.program, "bwrap");
+            assert!(launcher.args.iter().any(|arg| arg == "--unshare-pid"));
+            assert!(!launcher.env.iter().any(|(key, _)| key == "HOME"));
+        }
+    }
+
+    #[test]
+    fn namespace_support_matches_launcher_capability() {
+        let status = status_for(true, false, FilesystemIsolationMode::WorkspaceOnly);
+        assert_eq!(
+            status.namespace_supported,
+            cfg!(target_os = "linux") && super::bwrap_probe(&[])
+        );
     }
 }
