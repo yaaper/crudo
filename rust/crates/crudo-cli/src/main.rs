@@ -4605,9 +4605,9 @@ fn check_sandbox_health(status: &runtime::SandboxStatus) -> DiagnosticCheck {
     .with_hint(
         // #778: stable remediation hint — sandbox degraded on non-Linux hosts is expected, not an error
         if degraded && !status.supported {
-            "Sandbox namespace isolation requires Linux with `unshare`. On macOS/non-Linux hosts this warning is expected and can be ignored. Filesystem isolation is still active."
+            "Sandbox isolation requires Linux with a working `bwrap` (bubblewrap) that may create user namespaces. Without it, sandboxed bash commands are refused."
         } else if degraded {
-            "Check that the `unshare` binary is available and the process has the required capabilities."
+            "Check that `bwrap` (bubblewrap) is installed and allowed to create the requested namespaces."
         } else {
             ""
         },
